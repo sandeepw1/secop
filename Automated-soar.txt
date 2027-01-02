@@ -1,0 +1,81 @@
+git clone https://github.com/Shuffle/Shuffle.git
+cd Shuffle
+docker compose up -d
+docker compose ps
+Open your browser and go to http://localhost:3001 (or http://<VM-IP>:3001).
+Create your local admin username and password on the initial setup screen.
+
+Create the Playbook & Webhook Trigger
+
+1. In the Shuffle web UI, navigate to Workflows on the left sidebar and click New Workflow.
+2. Name it Lab - Suspicious IP Triage and click Submit (or Create from scratch).
+3. Delete the default Change Me placeholder node on the canvas.
+4. Under Triggers on the left panel, drag a Webhook node onto the canvas.
+5. Click the Webhook node, copy the Webhook URI displayed in the right-hand settings panel, and click Start to activate the listener
+
+
+Send a Test Alert to Populate Sample Data
+
+Building workflows is much easier once Shuffle sees the JSON structure of an incoming alert. Run this curl command from your terminal (replacing <YOUR_WEBHOOK_URI> with the URL you copied
+curl -X POST "<YOUR_WEBHOOK_URI>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "alert_title": "SSH Brute Force Detected",
+    "severity": "high",
+    "src_ip": "185.220.101.1",
+    "dst_host": "web-server-01",
+    "user": "admin"
+  }'
+
+(Note: 185.220.101.1 is a public Tor exit node that will reliably trigger hits on VirusTotal without touching any real victim infrastructure.)
+
+In Shuffle, click the Run/Refresh icon (bottom panel) to confirm the execution succeeded and inspect the incoming JSON payload.
+
+
+Add Threat Intelligence Enrichment (VirusTotal)
+
+1. In the left panel under Apps, search for VirusTotal and drag it onto the canvas.
+2. Draw a connecting arrow from the Webhook node to the VirusTotal node.
+3. Click the VirusTotal node to configure it on the right panel:
+	• Authentication: Click Authenticate VirusTotal, paste your free API key, and save.
+	• Action: Select Get an IP address report.
+	• IP: Click the field, click the + icon (or type $exec.src_ip) to dynamically map src_ip from the Webhook trigger.
+4. Click the Save button (floppy disk icon) and run a test execution (or re-run the curl command). Inspect the VirusTotal node output in the execution results to locate body.data.attributes.last_analysis_stats.malicious
+
+
+Add Decision Logic (Branching Condition)
+
+Now tell the playbook to act only if VirusTotal flags the IP as malicious:
+1. Drag a Shuffle Tools app onto the canvas and connect VirusTotal → Shuffle Tools.
+2. Click the arrow (line) between VirusTotal and Shuffle Tools to add a Condition.
+3. Set the condition rule:
+	• Source: $VirusTotal.body.data.attributes.last_analysis_stats.malicious
+	• Operator: larger than (>)
+	• Target: 2 (meaning at least 3 security vendors flagged the IP)
+
+
+Add Containment & Notification Actions
+
+In a real SOC, you would connect a firewall (e.g., Palo Alto, pfSense) or EDR (e.g., Wazuh Active Response, CrowdStrike) here. In a standalone lab, you can simulate both the notification and containment log:
+1. Configure the Shuffle Tools node from Step 5:
+	• Action: Select Repeat back to me (or connect a Slack / Discord / Email app if you have a test webhook).
+	• Call: Enter a structured containment summary using dynamic variables
+[CONTAINMENT EXECUTED] Blocked malicious IP $exec.src_ip targeting $exec.dst_host. VirusTotal malicious detections: $VirusTotal.body.data.attributes.last_analysis_stats.malicious.
+
+1. (Optional) Add a Human Approval Gate: Drag a User Input node between VirusTotal and your containment action if you want the playbook to pause and wait for an analyst click before executing.
+2. Click Save on the workflow.
+
+
+Test End-to-End (Malicious vs. Benign)
+
+Run two curl tests to verify your branching logic works properly:
+• Test 1 (Benign IP — should stop at the condition):
+
+curl -X POST "<YOUR_WEBHOOK_URI>" -H "Content-Type: application/json" \
+  -d '{"alert_title": "Login Attempt", "src_ip": "8.8.8.8", "dst_host": "web-server-01"}'
+• Expected result: VirusTotal runs, sees 0 malicious detections, and stops before the containment step.
+• Test 2 (Suspicious IP — should trigger containment)
+curl -X POST "<YOUR_WEBHOOK_URI>" -H "Content-Type: application/json" \
+  -d '{"alert_title": "SSH Brute Force", "src_ip": "185.220.101.1", "dst_host": "web-server-01"}'
+
+Expected result: VirusTotal returns >2 detections, passes the condition gate, and fires the containment output.
